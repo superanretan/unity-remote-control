@@ -90,6 +90,9 @@ Two more rules that matter:
 
 - **Single-region, not Global.** Global databases serve reads from eventually-consistent replicas, which breaks the two read-your-writes paths we rely on: *offer written by instance A, read immediately by instance B* and *`SET NX` pairing arbitration* (a lagging replica would admit two controllers).
 - The server uses **`ioredis` over TCP**, two connections per instance: one subscriber, one for commands.
+  - Only the subscriber has a `commandTimeout` (5 s). On a black-holed connection a `SUBSCRIBE` would otherwise hang for minutes. A timed-out command is not withdrawn and may still run later; that is harmless for `SUBSCRIBE` and `PING`, but a late mailbox `LPOP` would lose messages.
+  - The `message` listener is registered before the first `SUBSCRIBE`, not in its `.then()`. ioredis re-subscribes on reconnect only to channels whose reply it has seen, so if a cold start loses that first `SUBSCRIBE`, a listener added on success never exists and the instance stays deaf. `resubscribe()` is idempotent; the doorbell calls it while the instance does not hear itself.
+  - Reconnect back-off is 1, 2, 4, then 5 s. ioredis counts failed attempts until a connection is ready, so attempts that sat frozen with an idle Vercel instance (each timing out on thaw) used to grow the delay as if Redis had refused them. An attempt older than twice its 10 s connect timeout was frozen, not refused, and is retried after 50 ms.
 
 **Free-tier budget.** An active paired session costs roughly 5–7 K Redis commands per hour (heartbeat every
 2 s, device-list poll every 5 s, maintenance tick every 10 s). A one-hour presentation plus a few short test

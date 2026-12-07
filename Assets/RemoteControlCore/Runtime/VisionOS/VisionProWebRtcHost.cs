@@ -47,8 +47,7 @@ namespace SuperAnretan.RemoteControl
         [Tooltip("Seconds allowed between receiving the offer and the DataChannel opening.")]
         [SerializeField] private float _connectTimeout = 20f;
 
-        [Tooltip("Seconds to wait in the ICE 'disconnected' state before giving up on the session. " +
-                 "'disconnected' is transient (lost packets, a Wi-Fi roam) and usually heals on its own.")]
+        [Tooltip("Seconds to wait in the transient ICE 'disconnected' state before giving up on the session.")]
         [SerializeField] private float _disconnectedGrace = 15f;
 
         [Tooltip("Max DataChannel message size accepted for a command.")]
@@ -259,9 +258,7 @@ namespace SuperAnretan.RemoteControl
             if (!HasSession) return;
             if (msg.fromId != _controllerId && !string.IsNullOrEmpty(msg.fromId)) return;
 
-            // controller-gone is the server reporting a lapsed pairing lease (controller between sockets,
-            // store hiccup). An open DataChannel is the better witness; a controller that is really gone
-            // fails ICE on its own.
+            // A lapsed server lease is not proof: a controller that is really gone fails ICE on its own.
             if (msg.reason == ServerControllerGone && _connected)
             {
                 Log("[Signaling] controller-gone ignored — the peer link is alive.");

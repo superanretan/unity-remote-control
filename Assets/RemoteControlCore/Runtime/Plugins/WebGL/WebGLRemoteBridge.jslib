@@ -9,9 +9,7 @@
 //
 // Identity: a stable 128-bit clientId in sessionStorage (survives F5 in the same tab; Web Locks make
 // a duplicated tab pick a fresh id), sent in register-controller so the server keeps pairing across
-// the forced socket reconnect. A signaling drop is routine and never tears down an established peer,
-// and neither does the server's host-timeout: once the peer link is up, only the link itself, the
-// host or the user ends the session.
+// the forced socket reconnect. A signaling drop is routine and never tears down an established peer.
 
 var WebGLRemoteBridgeLib = {
 
@@ -75,7 +73,6 @@ var WebGLRemoteBridgeLib = {
     },
 
     log: function (msg) {
-      // Also in the browser console, where it survives a controller UI that shows no log.
       try { console.log("[WebGLRemote] " + msg); } catch (e) {}
       WebGLRemote.emit("log", msg);
     },
@@ -210,8 +207,7 @@ var WebGLRemoteBridgeLib = {
       ws.onclose = function (ev) {
         if (S.ws !== ws) return;
         S.ws = null;
-        // Back-off resets only after a socket that registered and held: a server that acks and then
-        // drops the registration would otherwise be retried every second.
+        // Only a socket that registered and held resets the back-off.
         if (S.registeredAt && Date.now() - S.registeredAt >= 10000) S.reconnectDelay = 1000;
         S.registered = false;
         S.registeredAt = 0;
@@ -317,8 +313,7 @@ var WebGLRemoteBridgeLib = {
         case "disconnect":
           // Only the paired host (or the server speaking for it: host-timeout) may end our session.
           if (!S.pc || (msg.fromId && S.targetDeviceId && msg.fromId !== S.targetDeviceId)) break;
-          // host-timeout only says the host's heartbeat lapsed (busy main loop, signaling gap). A live
-          // peer link is the better witness; a host that is really gone fails ICE on its own.
+          // A lapsed host heartbeat is not proof: a host that is really gone fails ICE on its own.
           if (msg.reason === "host-timeout" && S.peerAlive()) {
             S.log("[Signaling] host-timeout ignored — the peer link is alive");
             break;
@@ -580,8 +575,7 @@ var WebGLRemoteBridgeLib = {
       S.lastFrameAt = now;
     },
 
-    // Once a second while a stream is attached: restarts a <video> the browser paused, and says once
-    // per stall whether nothing arrives from the headset or packets arrive and nothing decodes.
+    // Restarts a paused <video> and logs once per stall whether nothing arrives or nothing decodes.
     watchVideo: function () {
       var S = WebGLRemote, v = S.video, pc = S.pc;
       if (!v || !S.stream || !pc || !S.connected) return;

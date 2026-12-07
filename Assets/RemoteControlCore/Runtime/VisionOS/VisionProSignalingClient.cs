@@ -216,8 +216,7 @@ namespace SuperAnretan.RemoteControl
                 }
 
                 if (ct.IsCancellationRequested) break;
-                // Back-off resets only after a socket that registered and held: a server that accepts the
-                // socket and then fails or drops the registration would otherwise be retried every second.
+                // Only a socket that registered and held resets the back-off.
                 if (registration.Acked && NowMs - openedAt >= StableSocketMs) delayMs = 1000;
                 Enqueue("__log", $"[Signaling] Reconnect in {delayMs / 1000f:0.#}s", generation);
                 try { await Task.Delay(delayMs, ct); } catch (OperationCanceledException) { break; }
@@ -259,8 +258,7 @@ namespace SuperAnretan.RemoteControl
                     if (msg.type == "registered") registration.Acked = true;
                     else if (msg.type == "error" && RegistrationLost(registration, msg.message))
                     {
-                        // Registration happens once per socket: an unregistered one is invisible to
-                        // controllers and its paired controller is told the host timed out.
+                        // Registration happens once per socket, so only a fresh one can register again.
                         Enqueue("__log", "[Signaling] Not registered on this socket — reconnecting to register again.", generation);
                         return;
                     }

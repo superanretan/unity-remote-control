@@ -107,7 +107,7 @@ Keys (prefix `KEY_PREFIX`, default `rc`; one namespace per room):
 | `rc:<room>:pair:<deviceId>` | string `clientId`, TTL `PAIR_LEASE_SECONDS` | pairing lease + "busy" arbitration (`SET NX EX`) |
 | `rc:<room>:ctl:<clientId>` | string `deviceId`, same TTL | reverse map so a re-registering controller refreshes its lease immediately |
 | `rc:<room>:own:<role>:<id>` | string `<instance>:<epoch>`, TTL 1 h (refreshed per tick) | the single live socket allowed to speak for `<id>`; every message and every mailbox drain is fenced on it, so a replaced socket on another instance can neither steal messages nor release the lease before its eviction event arrives |
-| `rc:events` | pub/sub | `{t:"wake"\|"devices"\|"evict", room, id, …}` — a doorbell, never a transport |
+| `rc:events` | pub/sub | `{t:"wake"\|"devices"\|"evict"\|"doorbell", room, id, …}` — a doorbell, never a transport. Every instance also rings its own `doorbell` each tick to prove its subscriber still hears anything |
 
 All compare-and-set paths (lease acquire / refresh-if-owner / release-if-owner, mailbox push+trim+expire) are
 Lua scripts, so two instances can never interleave a `GET` and a `SET`.
@@ -143,6 +143,7 @@ cd SignalingServer && npx vercel --prod
 | `ALLOWED_ORIGINS` | recommended | any | comma list of browser origins, e.g. `https://controller.vercel.app`. Requests **without** an `Origin` header (Vision Pro `ClientWebSocket`) are allowed — the token is their gate |
 | `DEVICE_TIMEOUT` | optional | `15` | seconds without heartbeat before a host leaves the list (fallback when the host does not announce its own `deviceTimeout` — package ≥ 2.0 does) |
 | `PAIR_LEASE_SECONDS` | optional | `30` | pairing lease TTL; refreshed every `TICK_MS` by the instance holding the controller socket |
+| `PAIR_STALE_GRACE` | optional | `45` | seconds a paired host may stay stale (heartbeat paused by a busy main loop) before its controller is told `host-timeout`; a host that is really gone is noticed by the peers' own ICE first |
 | `TICK_MS` | optional | `10000` | maintenance tick: ping/pong, lease refresh, stale checks, subscriber keepalive |
 | `MAILBOX_TTL_SECONDS` / `MAILBOX_MAX` | optional | `45` / `200` | undelivered relay messages: max age / max count per recipient |
 | `KEY_PREFIX` | optional | `rc` | Redis key namespace (share one database between deployments) |
@@ -164,6 +165,9 @@ Expected: `"state":"ok"`, `"store":"redis"`, `"pubsub":"ok"`, `"lua":"ok"`, `"mi
 in `detail` / `misconfiguredDetail`. `state` can also be `degraded` (pub/sub down: relay still arrives via the
 mailbox on registration, but negotiation is slow) or `error` (Redis unreachable, or a Lua script rejected —
 the boot self-test dry-runs every script, so a broken one shows up immediately, not mid-session).
+`"doorbell"` is this instance's own pub/sub watchdog: `pending` until it first hears itself, `ok`, or `degraded`
+(its subscriber went silent after 2 ticks; it then drains its sockets' mailboxes every second and retries the
+`SUBSCRIBE` until the doorbell rings again, logging `[WARN] [doorbell]`).
 
 Then `curl "https://<project>.vercel.app/api/devices?token=<ROOM_TOKEN>"` → `[]` before the host starts, one
 entry after.
@@ -198,9 +202,9 @@ WebRTC session. Concretely:
 |---|---|---|
 | host socket closes | host removed, controller gets `disconnect{host-disconnected}`, status → available | nothing. Host reconnects in ~1 s and re-registers with the same `deviceId`; only a stale `lastSeen` (> `deviceTimeout`) removes it |
 | controller socket closes | pairing released, host gets `controller-disconnected`, status → available | nothing. Controller reconnects with the same `clientId` (sessionStorage) and its lease is refreshed immediately on `register-controller` |
-| `disconnect{host-disconnected \| host-timeout}` | on socket close / heartbeat sweep | **only** when the host's `lastSeen` is really stale — checked by the instance holding the controller socket. `WebGLRemoteTransport.ShouldRetry` treats these as final, so they must never be spurious |
+| `disconnect{host-disconnected \| host-timeout}` | on socket close / heartbeat sweep | **only** when the host's `lastSeen` has been stale for `PAIR_STALE_GRACE` — checked by the instance holding the controller socket. A controller on package ≥ 2.3.2 ignores it while its peer link is alive. `WebGLRemoteTransport.ShouldRetry` treats these as final, so they must never be spurious |
 | pairing ends | socket close, explicit disconnect | explicit `disconnect` from a **live** socket, or lease expiry (`PAIR_LEASE_SECONDS`, no instance anywhere refreshes it). The instance holding the **host** socket notices the vanished lease and sends `disconnect{controller-gone}` |
-| relay | direct `socket.send` to the peer | `RPUSH mbox:<target>` + `PUBLISH wake`. The recipient's instance drains on the doorbell **and right after registration** — a message published during a reconnect gap waits in the mailbox instead of being lost |
+| relay | direct `socket.send` to the peer | `RPUSH mbox:<target>` + `PUBLISH wake`. The recipient's instance drains on the doorbell, **right after registration** and on every tick — a message published during a reconnect gap waits in the mailbox instead of being lost, and an instance whose subscriber went silent (the host stays listed through heart-beats, but no offer reaches it) drains every second instead |
 | `device-list` | broadcast to local sockets | `PUBLISH devices`; every instance reads the registry once and pushes to its local controllers. The browser also polls every 5 s |
 | same id registers on a new socket | close old socket (`4000 replaced`) | same, across instances: registration claims the `own:` record, the old socket fails its ownership fence on its next message/drain and is closed (`evict` event or fence); the pairing is **not** released |
 
@@ -237,7 +241,7 @@ Unchanged from 1.x except where marked **new**.
 | host → controller | `{ "type":"answer", "targetId", "sessionId", "sdp" }` | |
 | both | `{ "type":"ice-candidate", "targetId", "sessionId", "candidate", "sdpMid", "sdpMLineIndex" }` | |
 | both | `{ "type":"disconnect", "targetId", "reason" }` | releases the lease **only** when sent by the lease owner (controller) or to the lease owner (host) |
-| server → controller | `{ "type":"disconnect", "fromId", "reason":"host-timeout" }` | host's `lastSeen` stale — the only server-originated disconnect towards a controller |
+| server → controller | `{ "type":"disconnect", "fromId", "reason":"host-timeout" }` | host's `lastSeen` stale for `PAIR_STALE_GRACE` — the only server-originated disconnect towards a controller |
 | server → host | `{ "type":"disconnect", "fromId", "reason":"controller-gone" }` | pairing lease expired |
 | server → client | `{ "type":"error", "message" }` | `unauthorized`, `origin-not-allowed`, `device-busy`, `device-not-found`, `not-registered`, `missing-targetId`, `invalid-sessionId`, `invalid-json`, `server-unavailable`, `server-misconfigured:<slug>` (deployment has no usable Redis — see §2.2) |
 

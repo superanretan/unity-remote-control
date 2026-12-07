@@ -64,6 +64,41 @@ test("full negotiation relays across instances: offer → answer → trickle ICE
   host.client.stopHeartbeat(); await host.client.close(); await ctl.client.close();
 });
 
+test("an instance whose pub/sub went silent still relays to its sockets and reports the doorbell degraded", async () => {
+  const deafCluster = await startCluster({ instances: 2, deaf: [0] });
+  try {
+    const [D, H] = deafCluster.nodes;
+    const deviceId = id("dev");
+    const host = await registerHost(D.url, deviceId);
+    const ctl = await registerController(H.url, id("ctl"));
+
+    ctl.client.send({ type: "offer", targetId: deviceId, sessionId: "s1", sdp: "v=0 offer" });
+    const offer = await host.client.next("offer", 4000);
+    assert.equal(offer.fromId, ctl.clientId);
+
+    // Both ends deaf: the answer to a controller on the silent instance arrives as well.
+    const deafCtl = await registerController(D.url, id("ctl"));
+    const otherDevice = id("dev");
+    const otherHost = await registerHost(H.url, otherDevice);
+    deafCtl.client.send({ type: "offer", targetId: otherDevice, sessionId: "s2", sdp: "v=0 offer" });
+    await otherHost.client.next("offer", 4000);
+    otherHost.client.send({ type: "answer", targetId: deafCtl.clientId, sessionId: "s2", sdp: "v=0 answer" });
+    assert.equal((await deafCtl.client.next("answer", 4000)).sdp, "v=0 answer");
+
+    let health;
+    for (let i = 0; i < 20; i++) {
+      health = await (await fetch(D.httpUrl + "/api/health")).json();
+      if (health.doorbell === "degraded") break;
+      await sleep(250);
+    }
+    assert.equal(health.doorbell, "degraded");
+    assert.equal((await (await fetch(H.httpUrl + "/api/health")).json()).doorbell, "ok");
+
+    for (const h of [host, otherHost]) { h.client.stopHeartbeat(); await h.client.close(); }
+    await ctl.client.close(); await deafCtl.client.close();
+  } finally { await deafCluster.stop(); }
+});
+
 test("fromId is stamped from the socket, never trusted from the payload", async () => {
   const deviceId = id("dev");
   const host = await registerHost(A.url, deviceId);
@@ -176,6 +211,7 @@ test("host that really dies: gone from the list after DEVICE_TIMEOUT, paired con
 
   host.client.stopHeartbeat();
   await host.client.terminate();          // app killed: no disconnect, no more heartbeats
+  assert.equal(await ctl.client.receives(m => m.type === "disconnect", 3600), false, "not while the stale grace runs");
   const disc = await ctl.client.next(m => m.type === "disconnect", 6000);
   assert.equal(disc.reason, "host-timeout");
   assert.equal(disc.fromId, deviceId);
@@ -187,6 +223,59 @@ test("host that really dies: gone from the list after DEVICE_TIMEOUT, paired con
   ctl.client.send({ type: "offer", targetId: deviceId, sessionId: "s2", sdp: "x" });
   assert.equal((await ctl.client.next("error")).message, "device-not-found");
   await ctl.client.close();
+});
+
+test("a paired host whose heartbeat only pauses (busy main loop) keeps its controller and its status changes", async () => {
+  const deviceId = id("dev");
+  const host = await registerHost(A.url, deviceId);
+  const ctl = await registerController(B.url, id("ctl"));
+  ctl.client.send({ type: "offer", targetId: deviceId, sessionId: "s1", sdp: "x" });
+  await host.client.next("offer");
+
+  host.client.stopHeartbeat();
+  await sleep(3700);                                    // stale (DEVICE_TIMEOUT 3 s), inside the 2 s grace
+  ctl.client.send({ type: "list-devices" });            // a list read removes the stale entry
+  await sleep(300);
+  host.client.send({ type: "set-status", status: "busy" });
+  host.client.send({ type: "heartbeat" });
+  host.client.heartbeat = setInterval(() => host.client.send({ type: "heartbeat" }), 500);
+  assert.equal(await ctl.client.receives(m => m.type === "disconnect", 3500), false, "a stall is not a host-timeout");
+  assert.equal(await cluster.store.pairOwner("default", deviceId), ctl.clientId, "lease kept through the stall");
+  const list = await (await fetch(A.httpUrl + "/devices")).json();
+  assert.equal(list.find(d => d.deviceId === deviceId)?.status, "busy");
+
+  clearInterval(host.client.heartbeat);
+  await host.client.close(); await ctl.client.close();
+});
+
+test("a registration the store could not complete closes the socket, and the retry registers", async () => {
+  const flaky = await startCluster({ instances: 1, failing: { 0: { registryUpsert: 1, pairOfController: 1 } } });
+  try {
+    const [F] = flaky.nodes;
+    const deviceId = id("dev");
+
+    const first = await Client.open(F.url);
+    first.send({ type: "register-device", deviceId, deviceName: "Flaky", platform: "visionOS", status: "available" });
+    assert.equal((await first.next("error")).message, "server-unavailable");
+    assert.equal((await first.closed).code, 1013);
+    const host = await registerHost(F.url, deviceId, "Flaky");
+
+    const clientId = id("ctl");
+    const lost = await Client.open(F.url);
+    lost.send({ type: "register-controller", clientId });
+    assert.equal((await lost.next("error")).message, "server-unavailable");
+    assert.equal((await lost.closed).code, 1013);
+    const ctl = await registerController(F.url, clientId);
+    ctl.client.send({ type: "offer", targetId: deviceId, sessionId: "s1", sdp: "x" });
+    assert.equal((await host.client.next("offer")).fromId, clientId);
+
+    const stray = await Client.open(F.url);
+    stray.send({ type: "heartbeat" });                  // a host that believes it is registered
+    assert.equal((await stray.next("error")).message, "not-registered");
+    assert.equal((await stray.closed).code, 1013);
+
+    host.client.stopHeartbeat(); await host.client.close(); await ctl.client.close();
+  } finally { await flaky.stop(); }
 });
 
 test("controller that vanishes without disconnect: host gets controller-gone after lease expiry; host stays available for others", async () => {

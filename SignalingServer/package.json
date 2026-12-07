@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "deploy": "vercel --prod",
-    "test": "node --test test/config.test.mjs test/signaling.test.mjs",
+    "test": "node --test test/config.test.mjs test/redis-store.test.mjs test/signaling.test.mjs",
     "test:soak": "node test/soak.mjs"
   },
   "engines": {

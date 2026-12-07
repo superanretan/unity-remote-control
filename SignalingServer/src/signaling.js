@@ -23,8 +23,12 @@ const OPEN = 1;
 const CLOSE_REPLACED = 4000;
 const CLOSE_UNAUTHORIZED = 4401;
 const CLOSE_ORIGIN = 4403;
+const CLOSE_TRY_AGAIN = 1013;
 const DRAIN_BATCH = 32;
 const OWNER_TTL_SEC = 3600;         // refreshed every tick; only there to garbage-collect dead instances' keys
+const DOORBELL_ROOM = "__doorbell";
+const DOORBELL_MISSED_TICKS = 2;    // one missed tick is normal after a frozen instance thaws
+const FAST_DRAIN_MS = 1000;
 
 export function createSignaling({ store, config, log = console.log }) {
   const instanceId = randomBytes(4).toString("hex");
@@ -36,6 +40,12 @@ export function createSignaling({ store, config, log = console.log }) {
   let closed = false;
   // pending | ok | degraded (pub/sub down) | error | misconfigured, reported by GET /api/health.
   let storeStatus = { state: "pending", detail: null };
+  // Own-doorbell watchdog, see checkDoorbell().
+  let doorbellState = "pending";    // pending until this instance first hears itself | ok | degraded
+  let doorbellOutstanding = false;
+  let doorbellMissed = 0;
+  let doorbellReverified = false;
+  let fastDrainTimer = null;
 
   const verbose = (line) => { if (config.verbose) log(line); };
 
@@ -94,6 +104,7 @@ export function createSignaling({ store, config, log = console.log }) {
   async function close() {
     closed = true;
     if (tickTimer) clearInterval(tickTimer);
+    if (fastDrainTimer) { clearInterval(fastDrainTimer); fastDrainTimer = null; }
     if (unsubscribe) unsubscribe();
     for (const s of sockets) { try { s.terminate(); } catch { /* ignore */ } }
     sockets.clear();
@@ -109,6 +120,7 @@ export function createSignaling({ store, config, log = console.log }) {
       entryJson: null,         // host: last registry entry we wrote (to self-heal after a registry loss)
       chain: Promise.resolve(), lastSeq: 0, draining: false, drainAgain: false,
       peerDeviceId: null,      // controller: deviceId it holds a lease for
+      hostStaleSince: 0,       // controller: when its paired host was first seen stale
       pairedWith: null,        // host: controller id last observed on its lease
     };
     sockets.add(socket);
@@ -135,6 +147,9 @@ export function createSignaling({ store, config, log = console.log }) {
         .catch((e) => {
           log(`[handle] ${msg.type} failed: ${e.message}`);
           sendError(socket, "server-unavailable");
+          // Clients register once per socket: left open, this one would stay unregistered until the next
+          // forced reconnect while its peer is told it timed out.
+          if (msg.type === "register-device" || msg.type === "register-controller") closeForRetry(socket);
         });
     });
 
@@ -243,7 +258,11 @@ export function createSignaling({ store, config, log = console.log }) {
 
   async function heartbeat(socket) {
     const rc = socket.rc;
-    if (rc.role !== "host") return sendError(socket, "not-registered");
+    if (rc.role !== "host") {
+      sendError(socket, "not-registered");
+      closeForRetry(socket);
+      return;
+    }
     const ok = await store.registryTouch(rc.room, rc.id, Date.now());
     if (!ok && rc.entryJson) {
       // Registry entry vanished (Redis flush / eviction) while the socket is alive: put it back
@@ -257,12 +276,14 @@ export function createSignaling({ store, config, log = console.log }) {
   async function setStatus(socket, msg) {
     const rc = socket.rc;
     if (rc.role !== "host") return sendError(socket, "not-registered");
+    // A stalled host's entry may have been removed as stale; its status change must not be lost with it.
     const current = await store.registryGet(rc.room, rc.id);
-    if (!current) return sendError(socket, "not-registered");
+    const currentJson = current ? current.entryJson : rc.entryJson;
+    if (!currentJson) return sendError(socket, "not-registered");
     let entry;
-    try { entry = JSON.parse(current.entryJson); } catch { entry = { deviceId: rc.id }; }
+    try { entry = JSON.parse(currentJson); } catch { entry = { deviceId: rc.id }; }
     const status = normalizeStatus(msg.status);
-    if (entry.status === status) return;
+    if (current && entry.status === status) return;
     entry.status = status;
     rc.entryJson = JSON.stringify(entry);
     await store.registryUpsert(rc.room, rc.id, rc.entryJson, Date.now());
@@ -303,6 +324,10 @@ export function createSignaling({ store, config, log = console.log }) {
     store.publish({ t: "evict", room: rc.room, role, id, epoch: rc.epoch, instance: instanceId }).catch(() => {});
   }
 
+  function closeForRetry(socket) {
+    try { socket.close(CLOSE_TRY_AGAIN, "server-unavailable"); } catch { /* ignore */ }
+  }
+
   function evict(socket, why) {
     const rc = socket.rc;
     if (!rc || rc.evicted) return;
@@ -336,6 +361,7 @@ export function createSignaling({ store, config, log = console.log }) {
       const lease = await store.pairAcquire(rc.room, targetId, rc.id, config.pairLeaseSec);
       if (!lease.ok) return send(socket, { type: "error", message: "device-busy" });
       rc.peerDeviceId = targetId;
+      rc.hostStaleSince = 0;
       await store.publish({ t: "devices", room: rc.room });
     }
 
@@ -433,8 +459,59 @@ export function createSignaling({ store, config, log = console.log }) {
       case "devices":
         scheduleDeviceList(ev.room);
         return;
+      case "doorbell":
+        if (ev.instance === instanceId) onOwnDoorbell();
+        return;
       default:
         return;
+    }
+  }
+
+  // ───────── doorbell watchdog ─────────
+  //
+  // Pub/sub is the only thing that starts a mailbox drain between registrations. A subscriber that silently
+  // stopped receiving (black-holed TCP, a first SUBSCRIBE lost during a cold start) leaves every socket on this
+  // instance deaf while heart-beats, which only need the command connection, keep the host listed: offers are
+  // queued for it and never delivered. Each tick rings this instance's own doorbell; while it stays silent the
+  // local mailboxes are drained on a short timer instead and the subscription is retried.
+
+  async function checkDoorbell() {
+    if (doorbellOutstanding) doorbellMissed++;
+    if (doorbellState !== "degraded" && doorbellMissed >= DOORBELL_MISSED_TICKS) {
+      doorbellState = "degraded";
+      log(`[WARN] [doorbell] instance ${instanceId} does not hear its own pub/sub — draining mailboxes every ${FAST_DRAIN_MS} ms until it does`);
+      fastDrainTimer = setInterval(drainAllLocal, FAST_DRAIN_MS);
+      if (typeof fastDrainTimer.unref === "function") fastDrainTimer.unref();
+    }
+    if (doorbellState === "degraded" && typeof store.resubscribe === "function") store.resubscribe().catch(() => {});
+    doorbellOutstanding = true;
+    await store.publish({ t: "doorbell", room: DOORBELL_ROOM, instance: instanceId });
+  }
+
+  function onOwnDoorbell() {
+    doorbellOutstanding = false;
+    doorbellMissed = 0;
+    const recovered = doorbellState === "degraded";
+    doorbellState = "ok";
+    if (recovered) {
+      if (fastDrainTimer) { clearInterval(fastDrainTimer); fastDrainTimer = null; }
+      log(`[doorbell] instance ${instanceId} hears its pub/sub again`);
+    }
+    // A cold start whose first SUBSCRIBE timed out reported "error" for good; the subscription works now.
+    if (storeStatus.state === "error" && (recovered || !doorbellReverified)) {
+      doorbellReverified = true;
+      verifyStore().catch(() => {});
+    }
+  }
+
+  function drainAllLocal() {
+    if (closed) return;
+    for (const r of rooms.values()) {
+      for (const table of [r.hosts, r.controllers]) {
+        for (const s of table.values()) {
+          if (s.readyState === OPEN && !s.rc.evicted) drainMailbox(s).catch(e => log(`[drain] ${e.message}`));
+        }
+      }
     }
   }
 
@@ -493,8 +570,10 @@ export function createSignaling({ store, config, log = console.log }) {
     if (closed) return;
     const now = Date.now();
 
-    // The subscriber connection has no outbound traffic of its own, and providers reap idle ones.
-    await store.keepalive();
+    // The subscriber connection has no outbound traffic of its own, and providers reap idle ones. Not awaited:
+    // a PING on a dead subscriber must not hold up the rest of the tick.
+    store.keepalive().catch(() => {});
+    try { await checkDoorbell(); } catch (e) { log(`[doorbell] ${e.message}`); }
 
     // Dead-TCP detection. terminate() is not "device left": the client reconnects and re-registers.
     for (const s of sockets) {
@@ -518,12 +597,20 @@ export function createSignaling({ store, config, log = console.log }) {
         const deviceId = rc.peerDeviceId;
         const host = await store.registryGet(room, deviceId);
         if (!host || isStale(host, now)) {
-          // Only here — with a stale lastSeen — is the host declared gone. Never on socket close.
-          send(s, { type: "disconnect", fromId: deviceId, reason: "host-timeout" });
-          await store.pairRelease(room, deviceId, rc.id);
-          rc.peerDeviceId = null;
-          await store.publish({ t: "devices", room });
-          continue;
+          // A host whose main loop is busy (scene load) pauses its heartbeat while the WebRTC session keeps
+          // running, so a stale lastSeen alone must not end the pairing. A host that is really gone is
+          // noticed by the peers' own ICE long before the grace runs out.
+          if (!rc.hostStaleSince) rc.hostStaleSince = now;
+          if (now - rc.hostStaleSince >= config.pairStaleGraceMs) {
+            send(s, { type: "disconnect", fromId: deviceId, reason: "host-timeout" });
+            await store.pairRelease(room, deviceId, rc.id);
+            rc.peerDeviceId = null;
+            rc.hostStaleSince = 0;
+            await store.publish({ t: "devices", room });
+            continue;
+          }
+        } else {
+          rc.hostStaleSince = 0;
         }
         if (!await store.pairRefresh(room, deviceId, rc.id, config.pairLeaseSec)) rc.peerDeviceId = null;   // lost to expiry/other
       }
@@ -543,6 +630,10 @@ export function createSignaling({ store, config, log = console.log }) {
         }
       }
     }
+
+    // A single wake lost while the subscriber reconnects would otherwise wait for the recipient's next
+    // registration (up to 300 s on Vercel); the mailbox TTL is shorter than that.
+    drainAllLocal();
   }
 
   // ───────── HTTP (health + debug registry) ─────────
@@ -590,6 +681,7 @@ export function createSignaling({ store, config, log = console.log }) {
         redisUrlSource: config.redisUrlSource,
         ping,
         pubsub: last?.pubsub ?? "unknown",
+        doorbell: doorbellState,
         lua: last?.lua ?? "unknown",
         misconfigured: config.misconfigured?.slug ?? null,
         misconfiguredDetail: config.misconfigured?.detail ?? null,

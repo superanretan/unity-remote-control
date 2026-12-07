@@ -78,7 +78,8 @@ const LUA = {
 const LUA_KEYS = { mailboxPush: 2, pairAcquire: 2, pairRefresh: 2, pairRelease: 2, registryRemoveIfStale: 2, refreshOwner: 1 };
 
 export class RedisStore {
-  constructor(url, { keyPrefix = "rc", log = console.log } = {}) {
+  // createClient is a seam for tests; production always builds ioredis connections.
+  constructor(url, { keyPrefix = "rc", log = console.log, createClient = (u, o) => new Redis(u, o) } = {}) {
     this.kind = "redis";
     this._p = keyPrefix;
     this._log = log;
@@ -89,8 +90,11 @@ export class RedisStore {
       connectTimeout: 10000,
       retryStrategy: (times) => Math.min(1000 * 2 ** Math.min(times, 5), 15000),
     };
-    this.cmd = new Redis(url, opts);
-    this.sub = new Redis(url, opts);
+    this.cmd = createClient(url, opts);
+    // Subscriber only: on a black-holed connection a SUBSCRIBE would otherwise hang until the kernel gives up
+    // (minutes) and block every retry. A timed-out command is not withdrawn and may still run later, which is
+    // harmless for SUBSCRIBE and PING but would silently lose a mailbox LPOP, so the command connection has none.
+    this.sub = createClient(url, { ...opts, commandTimeout: 5000 });
     for (const [name, lua] of Object.entries(LUA)) this.cmd.defineCommand(name, { numberOfKeys: LUA_KEYS[name], lua });
 
     for (const [label, c] of [["cmd", this.cmd], ["sub", this.sub]]) {
@@ -100,17 +104,31 @@ export class RedisStore {
 
     this._handlers = new Set();
     this._eventsChannel = `${this._p}:events`;
-    this._ready = this.sub.subscribe(this._eventsChannel).then(() => {
-      this.sub.on("message", (_channel, payload) => {
-        let event;
-        try { event = JSON.parse(payload); } catch { return; }
-        for (const h of this._handlers) { try { h(event); } catch (e) { this._log(`[redis] handler threw: ${e.message}`); } }
-      });
+    // Registered before the first SUBSCRIBE, never inside its .then(): ioredis re-subscribes on reconnect only
+    // the channels whose SUBSCRIBE reply it has seen, so when that first one is lost (connect timeout, frozen
+    // cold start) a listener added on its success never exists and the instance stays deaf to every wake.
+    this.sub.on("message", (_channel, payload) => {
+      let event;
+      try { event = JSON.parse(payload); } catch { return; }
+      for (const h of this._handlers) { try { h(event); } catch (e) { this._log(`[redis] handler threw: ${e.message}`); } }
     });
-    // A dropped subscriber connection re-subscribes automatically (ioredis keeps the subscription set).
+    this._subscribing = null;
+    // verifyStore() reports a failure; the catch only keeps an unawaited rejection from killing the process.
+    this.resubscribe().catch(() => {});
   }
 
-  async ready() { await this._ready; }
+  // Resolves once the events channel is subscribed; a later call retries a SUBSCRIBE that failed before.
+  async ready() { await this.resubscribe(); }
+
+  // Idempotent (SUBSCRIBE to a channel already subscribed only confirms it again), so the doorbell watchdog in
+  // signaling.js can call it whenever this instance stops hearing its own pub/sub.
+  resubscribe() {
+    if (!this._subscribing) {
+      this._subscribing = this.sub.subscribe(this._eventsChannel).finally(() => { this._subscribing = null; });
+    }
+    return this._subscribing;
+  }
+
   async ping() { return (await this.cmd.ping()) === "PONG"; }
 
   // Boot check reported by GET /api/health: is Redis reachable, does the pub/sub doorbell ring, and

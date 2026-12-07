@@ -20,12 +20,38 @@ export async function makeStore(config) {
   return new MemoryStore();
 }
 
-export async function startCluster({ instances = 2, env = {} } = {}) {
-  const config = loadConfig({ DEVICE_TIMEOUT: "3", PAIR_LEASE_SECONDS: "5", TICK_MS: "500", MAILBOX_TTL_SECONDS: "10", ...env });
+// A view of `store` whose pub/sub never delivers anything, like an instance whose Redis subscriber went silent.
+export function deafStore(store) {
+  return new Proxy(store, {
+    get(target, key) {
+      if (key === "subscribe") return () => () => {};
+      const value = target[key];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+// A view of `store` whose listed methods reject for their first N calls, like commands sent while Redis reconnects.
+export function failingStore(store, failures) {
+  const left = { ...failures };
+  return new Proxy(store, {
+    get(target, key) {
+      const value = target[key];
+      if (typeof value !== "function") return value;
+      if (left[key] > 0) return async () => { left[key]--; throw new Error("Command timed out"); };
+      return value.bind(target);
+    },
+  });
+}
+
+export async function startCluster({ instances = 2, env = {}, deaf = [], failing = {} } = {}) {
+  const config = loadConfig({ DEVICE_TIMEOUT: "3", PAIR_LEASE_SECONDS: "5", PAIR_STALE_GRACE: "2", TICK_MS: "500", MAILBOX_TTL_SECONDS: "10", ...env });
   const store = await makeStore(config);
   const nodes = [];
   for (let i = 0; i < instances; i++) {
-    const signaling = createSignaling({ store, config, log: process.env.TEST_LOG ? console.log : quiet });
+    let nodeStore = deaf.includes(i) ? deafStore(store) : store;
+    if (failing[i]) nodeStore = failingStore(nodeStore, failing[i]);
+    const signaling = createSignaling({ store: nodeStore, config, log: process.env.TEST_LOG ? console.log : quiet });
     const server = http.createServer((req, res) => signaling.handleHttp(req, res));
     const wss = new WebSocketServer({ server, maxPayload: config.maxMessageBytes });
     signaling.attach(wss);

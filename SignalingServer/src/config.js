@@ -7,6 +7,7 @@
 //   KEY_PREFIX            Redis key namespace (default "rc")
 //   DEVICE_TIMEOUT        seconds without heartbeat before a host leaves the device list (default 15)
 //   PAIR_LEASE_SECONDS    controller ↔ host pairing lease TTL (default 30); refreshed every TICK_MS
+//   PAIR_STALE_GRACE      seconds a paired host may stay stale before its controller is told host-timeout (default 45)
 //   TICK_MS               per-instance maintenance tick: ping/pong, lease refresh, stale checks (default 10000)
 //   MAILBOX_TTL_SECONDS   how long undelivered relay messages survive (default 45)
 //   MAILBOX_MAX           max queued messages per recipient (default 200, oldest dropped)
@@ -53,6 +54,7 @@ export function loadConfig(env = process.env) {
     misconfigured,
     deviceTimeoutMs: clamp(num(env.DEVICE_TIMEOUT, 15), 3, 600) * 1000,
     pairLeaseSec: clamp(num(env.PAIR_LEASE_SECONDS, 30), 5, 3600),
+    pairStaleGraceMs: clamp(num(env.PAIR_STALE_GRACE, 45), 0, 3600) * 1000,
     // 10 s keeps a 30 s lease refreshed three times per period while roughly halving the Redis command
     // count of an idle-but-connected session (relevant for a free provider quota).
     tickMs: clamp(num(env.TICK_MS, 10000), 500, 60000),

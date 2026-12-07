@@ -46,7 +46,9 @@ Vercel closes every WebSocket after **300 s** (Hobby max duration). Both clients
 a socket closing changes nothing — not the registry, not the pairing, not the WebRTC session. A host leaves the list only when its
 `lastSeen` is older than the `deviceTimeout` it announced (`NetworkConfig.DeviceTimeout`, 15 s); a pairing ends only on an explicit
 `disconnect` from a live socket or when its 30 s lease is not refreshed by any instance (`disconnect{controller-gone}` to the host).
-`disconnect{host-timeout}` reaches the controller only for a really stale host. One controller per host: pairing is a `SET NX`
+`disconnect{host-timeout}` reaches the controller only for a host stale for a further 45 s (`PAIR_STALE_GRACE`). Since 2.3.2 neither
+server verdict ends an established session: with the DataChannel open the controller ignores `host-timeout` and the host ignores
+`controller-gone`, because the peer link itself is the better witness. One controller per host: pairing is a `SET NX`
 lease, so of two simultaneous offers exactly one wins and the other gets `error: device-busy`.
 
 Auth: `?token=<ROOM_TOKEN>` (`NetworkConfig.SignalingToken`, appended automatically), `ALLOWED_ORIGINS`, input validation.
@@ -303,7 +305,9 @@ controller log shows `[DataChannel] Received: [capture] topic=capture value=stre
 | `Signaling reconnecting...` every 5 min | Normal on Vercel Hobby (300 s max duration). Session and list are unaffected; if they are, the server is not the 2.0 one. |
 | `Signaling offline — reconnecting...` | URL/port, TLS cert validity, mixed content (https page + `ws://` is blocked), firewall. |
 | `error: device-busy` | Another controller holds the pairing lease; it is released by its explicit `disconnect` or expires 30 s after its last socket vanished. |
-| Host log `Peer disconnect … (controller-gone)` | The controller's pairing lease expired: tab killed without `disconnect`, or no instance refreshed it for 30 s. Expected; host is available again. |
+| Host log `Peer disconnect … (controller-gone)` | The controller's pairing lease expired: tab killed without `disconnect`, or no instance refreshed it for 30 s. Ends a session that was still negotiating; ignored (`controller-gone ignored`) while the DataChannel is open. |
+| Session drops mid-use | Read the reason: browser console `[WebGLRemote] [WebRTC] peer closed — reason: …`, host log `[WebRTC] Session ended — reason: …`. `peer-disconnected` / `peer-failed` = the network path was gone for 15 s / ICE gave up; `datachannel-closed` = the channel itself closed (oversized message); `host-timeout` / `controller-gone` should no longer appear on an open session. |
+| Picture freezes, session stays up | Browser console `[Video] no decoded frame for 3 s …` says which side: `nothing arrives from the headset` (host stopped pushing frames or the network path is down) or `bytes/s arrive but nothing decodes` (browser decoder). On the host look for `[Video] no new main camera frame` and `[Signaling] Main loop stalled`. |
 | ICE `failed` | No route between peers (different networks) → add TURN. Vision Pro denied Local Network permission → Settings ▸ Privacy ▸ Local Network. |
 | DataChannel never opens | Answer never arrived (host native bridge missing → `Native bridge unavailable` log; only device builds have WebRTC). |
 | Video track missing | Host log `capture-error`: `-5801` = consent declined, `-5803` = recording failed to start (retry after leaving/entering immersive space), `replaykit-unavailable` = another app records. |

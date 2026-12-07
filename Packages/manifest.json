@@ -1,6 +1,6 @@
 {
   "dependencies": {
-  "com.unity.pipeline": "0.6.0-exp.1",
+  "com.unity.pipeline": "1.0.1",
     "com.unity.ai.navigation": "2.0.10",
     "com.unity.transport": "2.4.0",
     "com.unity.collab-proxy": "2.11.3",

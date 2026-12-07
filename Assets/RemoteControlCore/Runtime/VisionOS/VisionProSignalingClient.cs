@@ -56,6 +56,16 @@ namespace SuperAnretan.RemoteControl
         // Milliseconds (monotonic) of the last Update; read from the connection loop's threads.
         private long _lastMainLoopTick;
 
+        private const int RegistrationTimeoutMs = 10000;
+        // A socket that registered and held this long counts as healthy and resets the reconnect back-off.
+        private const int StableSocketMs = 10000;
+
+        // Per socket, so a run loop that is still unwinding cannot mark its successor registered.
+        private sealed class Registration
+        {
+            public volatile bool Acked;
+        }
+
         private static long NowMs => Stopwatch.GetTimestamp() * 1000 / Stopwatch.Frequency;
 
         // The heartbeat and the reconnect run on thread-pool threads and keep going while the player loop is
@@ -167,12 +177,14 @@ namespace SuperAnretan.RemoteControl
                 if (ct.IsCancellationRequested) break;
 
                 var ws = new ClientWebSocket();
+                var registration = new Registration();
+                long openedAt = 0;
                 _socket = ws;
                 try
                 {
                     Enqueue("__log", $"[Signaling] Connecting to {displayUrl}", generation);
                     await ws.ConnectAsync(uri, ct);
-                    delayMs = 1000;
+                    openedAt = NowMs;
                     Enqueue("__open", null, generation);
 
                     await SendAsync(ws, new SignalingMessage
@@ -186,8 +198,8 @@ namespace SuperAnretan.RemoteControl
                     }, ct);
 
                     using var loopCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    var heartbeatTask = HeartbeatAsync(ws, heartbeat, loopCts.Token, generation);
-                    await ReceiveLoopAsync(ws, loopCts.Token, generation);
+                    var heartbeatTask = HeartbeatAsync(ws, registration, heartbeat, loopCts.Token, generation);
+                    await ReceiveLoopAsync(ws, registration, loopCts.Token, generation);
                     loopCts.Cancel();
                     try { await heartbeatTask; } catch { /* cancelled */ }
                 }
@@ -204,13 +216,16 @@ namespace SuperAnretan.RemoteControl
                 }
 
                 if (ct.IsCancellationRequested) break;
+                // Back-off resets only after a socket that registered and held: a server that accepts the
+                // socket and then fails or drops the registration would otherwise be retried every second.
+                if (registration.Acked && NowMs - openedAt >= StableSocketMs) delayMs = 1000;
                 Enqueue("__log", $"[Signaling] Reconnect in {delayMs / 1000f:0.#}s", generation);
                 try { await Task.Delay(delayMs, ct); } catch (OperationCanceledException) { break; }
                 delayMs = Math.Min(delayMs * 2, 10000);
             }
         }
 
-        private async Task ReceiveLoopAsync(ClientWebSocket ws, CancellationToken ct, int generation)
+        private async Task ReceiveLoopAsync(ClientWebSocket ws, Registration registration, CancellationToken ct, int generation)
         {
             var buffer = new byte[16 * 1024];
             using var accumulator = new MemoryStream();
@@ -240,17 +255,36 @@ namespace SuperAnretan.RemoteControl
                 {
                     msg.generation = generation;
                     _inbox.Enqueue(msg);
+
+                    if (msg.type == "registered") registration.Acked = true;
+                    else if (msg.type == "error" && RegistrationLost(registration, msg.message))
+                    {
+                        // Registration happens once per socket: an unregistered one is invisible to
+                        // controllers and its paired controller is told the host timed out.
+                        Enqueue("__log", "[Signaling] Not registered on this socket — reconnecting to register again.", generation);
+                        return;
+                    }
                 }
             }
         }
 
-        private async Task HeartbeatAsync(ClientWebSocket ws, float intervalSeconds, CancellationToken ct, int generation)
+        private static bool RegistrationLost(Registration registration, string error) =>
+            error == "not-registered" || (error == "server-unavailable" && !registration.Acked);
+
+        private async Task HeartbeatAsync(ClientWebSocket ws, Registration registration, float intervalSeconds, CancellationToken ct, int generation)
         {
             var hb = new SignalingMessage { type = "heartbeat" };
             bool paused = false;
+            long openedAt = NowMs;
             while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
             {
                 await Task.Delay(TimeSpan.FromSeconds(intervalSeconds), ct);
+                if (!registration.Acked && NowMs - openedAt > RegistrationTimeoutMs)
+                {
+                    Enqueue("__log", "[Signaling] No registration ack from the server — reconnecting.", generation);
+                    try { ws.Abort(); } catch { /* ignore */ }
+                    return;
+                }
                 if (!MainLoopAlive)
                 {
                     // The socket stays open; the server drops the registry entry after deviceTimeout and the

@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.2] - 2026-12-04
+
+### Fixed
+- **A healthy session is no longer ended by its surroundings.** Three things could tear down a WebRTC session
+  whose peer link was fine:
+  - The browser closed the peer the moment `connectionState` became `disconnected`, which is a transient
+    state (lost packets, a Wi-Fi roam) that ICE usually leaves again within seconds. It now waits 15 s for
+    `connected` and only gives up at once on `failed` / `closed`. The host's `Disconnected Grace` default
+    goes from 5 s to 15 s to match (a value already serialized in a scene or prefab keeps its old number).
+  - The server's `host-timeout` (host heartbeat lapsed: main loop busy with a scene load, signaling gap)
+    and `controller-gone` (pairing lease lapsed) ended sessions although the DataChannel was open. The
+    controller now ignores `host-timeout` and the host ignores `controller-gone` while the DataChannel is
+    open; a peer that is really gone fails ICE on its own.
+  - A registration the server could not complete (`server-unavailable`, e.g. Redis reconnecting after a
+    cold start) left the socket open and unregistered until Vercel's next forced close, up to 300 s:
+    the host vanished from the list and its controller was told `host-timeout`. Both clients now drop
+    such a socket and register again with back-off; the host also does so when no `registered` ack
+    arrives within 10 s.
+- `track.onunmute` no longer depends on the `<video>` element's `readyState`, which could leave the picture
+  off for the rest of the session.
+
+### Added
+- The browser bridge logs to the browser console as well (`[WebGLRemote] …`), including the reason every
+  peer was closed, restarts a `<video>` the browser paused, and reports a stalled picture once per stall:
+  `[Video] no decoded frame for 3 s (…): nothing arrives from the headset` or
+  `… bytes/s arrive but nothing decodes`, then `[Video] frames are back after N s`.
+
 ## [2.3.1] - 2026-09-28
 
 ### Fixed

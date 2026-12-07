@@ -9,7 +9,9 @@
 //
 // Identity: a stable 128-bit clientId in sessionStorage (survives F5 in the same tab; Web Locks make
 // a duplicated tab pick a fresh id), sent in register-controller so the server keeps pairing across
-// the forced socket reconnect. A signaling drop is routine and never tears down an established peer.
+// the forced socket reconnect. A signaling drop is routine and never tears down an established peer,
+// and neither does the server's host-timeout: once the peer link is up, only the link itself, the
+// host or the user ends the session.
 
 var WebGLRemoteBridgeLib = {
 
@@ -24,6 +26,8 @@ var WebGLRemoteBridgeLib = {
     clientIdReady: null,
     memoryClientId: null,
     rejected: false,
+    registered: false,
+    registeredAt: 0,
     serverIceServers: [],
 
     pc: null,
@@ -34,6 +38,8 @@ var WebGLRemoteBridgeLib = {
     connectTimer: null,
     connected: false,
     userDisconnect: false,
+    disconnectedTimer: null,
+    disconnectedGraceMs: 15000,
 
     video: null,
     stream: null,
@@ -49,6 +55,9 @@ var WebGLRemoteBridgeLib = {
     uploadMode: null,   // null = not probed yet, then "texsubimage" | "teximage"
     uploadFails: 0,
     overlay: false,
+    watchTimer: null,
+    lastFrameAt: 0,
+    stalled: false,
 
     // ───────── util ─────────
     emit: function (type, payload) {
@@ -66,6 +75,8 @@ var WebGLRemoteBridgeLib = {
     },
 
     log: function (msg) {
+      // Also in the browser console, where it survives a controller UI that shows no log.
+      try { console.log("[WebGLRemote] " + msg); } catch (e) {}
       WebGLRemote.emit("log", msg);
     },
 
@@ -179,7 +190,8 @@ var WebGLRemoteBridgeLib = {
 
       ws.onopen = function () {
         opened = true;
-        S.reconnectDelay = 1000;
+        S.registered = false;
+        S.registeredAt = 0;
         S.rejected = false;
         // The server honours our id and evicts any older socket using it (same-tab reconnect).
         S.send({ type: "register-controller", clientId: S.clientId });
@@ -198,6 +210,11 @@ var WebGLRemoteBridgeLib = {
       ws.onclose = function (ev) {
         if (S.ws !== ws) return;
         S.ws = null;
+        // Back-off resets only after a socket that registered and held: a server that acks and then
+        // drops the registration would otherwise be retried every second.
+        if (S.registeredAt && Date.now() - S.registeredAt >= 10000) S.reconnectDelay = 1000;
+        S.registered = false;
+        S.registeredAt = 0;
         var reason = "code=" + ev.code + (ev.reason ? " reason=" + ev.reason : "");
         if (ev.code === 4000) {
           // "replaced": somebody else registered with our clientId while this socket was live.
@@ -227,6 +244,20 @@ var WebGLRemoteBridgeLib = {
       S.reconnectDelay = Math.min(S.reconnectDelay * 2, 10000);
     },
 
+    // An unregistered socket relays nothing and keeps no pairing lease alive: start over on a fresh one.
+    restartSocket: function (why) {
+      var S = WebGLRemote, ws = S.ws;
+      if (!ws) return;
+      S.log("[Signaling] " + why + " — reconnecting to register again");
+      try { ws.close(); } catch (e) {}
+    },
+
+    peerAlive: function () {
+      var S = WebGLRemote, pc = S.pc, dc = S.dc;
+      if (!pc || !dc || !S.connected || dc.readyState !== "open") return false;
+      return pc.connectionState === "connected" || pc.connectionState === "disconnected";
+    },
+
     disconnectSignaling: function () {
       var S = WebGLRemote;
       S.wantSignaling = false;
@@ -238,6 +269,8 @@ var WebGLRemoteBridgeLib = {
       var S = WebGLRemote;
       switch (msg.type) {
         case "registered":
+          S.registered = true;
+          S.registeredAt = Date.now();
           if (msg.clientId && msg.clientId !== S.clientId) {
             // Server replaced an invalid id with its own; adopt it so fromId stays consistent on reconnect.
             S.clientId = msg.clientId;
@@ -283,8 +316,14 @@ var WebGLRemoteBridgeLib = {
 
         case "disconnect":
           // Only the paired host (or the server speaking for it: host-timeout) may end our session.
-          if (S.pc && (!msg.fromId || !S.targetDeviceId || msg.fromId === S.targetDeviceId))
-            S.teardownPeer(msg.reason || "host-disconnected");
+          if (!S.pc || (msg.fromId && S.targetDeviceId && msg.fromId !== S.targetDeviceId)) break;
+          // host-timeout only says the host's heartbeat lapsed (busy main loop, signaling gap). A live
+          // peer link is the better witness; a host that is really gone fails ICE on its own.
+          if (msg.reason === "host-timeout" && S.peerAlive()) {
+            S.log("[Signaling] host-timeout ignored — the peer link is alive");
+            break;
+          }
+          S.teardownPeer(msg.reason || "host-disconnected");
           break;
 
         case "error":
@@ -295,6 +334,8 @@ var WebGLRemoteBridgeLib = {
             S.log("[Signaling] error: " + msg.message);
           }
           if (S.pc && !S.connected) S.teardownPeer("signaling-error");
+          if (msg.message === "not-registered" || (msg.message === "server-unavailable" && !S.registered))
+            S.restartSocket("server answered " + msg.message);
           break;
       }
     },
@@ -394,10 +435,19 @@ var WebGLRemoteBridgeLib = {
 
       pc.onconnectionstatechange = function () {
         if (S.pc !== pc) return;
-        S.emit("ice-state", pc.connectionState);
-        if (pc.connectionState === "failed" || pc.connectionState === "closed" ||
-            pc.connectionState === "disconnected") {
-          S.teardownPeer("peer-" + pc.connectionState);
+        var state = pc.connectionState;
+        S.emit("ice-state", state);
+        if (state === "connected") {
+          S.clearDisconnectedTimer();
+        } else if (state === "failed" || state === "closed") {
+          S.teardownPeer("peer-" + state);
+        } else if (state === "disconnected" && !S.disconnectedTimer) {
+          // Transient by definition (lost packets, a Wi-Fi roam): ICE usually heals within seconds.
+          S.log("[WebRTC] link interrupted — waiting up to " + (S.disconnectedGraceMs / 1000) + " s for it to recover");
+          S.disconnectedTimer = setTimeout(function () {
+            S.disconnectedTimer = null;
+            if (S.pc === pc && pc.connectionState !== "connected") S.teardownPeer("peer-disconnected");
+          }, S.disconnectedGraceMs);
         }
       };
 
@@ -407,7 +457,8 @@ var WebGLRemoteBridgeLib = {
         S.attachVideo(stream);
         ev.track.onended = function () { if (S.pc === pc) S.detachVideo(); };
         ev.track.onmute = function () { S.hasVideo = false; };
-        ev.track.onunmute = function () { if (S.video && S.video.readyState >= 2) S.hasVideo = true; };
+        // updateTexture checks readyState itself; gating on it here could leave the picture off for good.
+        ev.track.onunmute = function () { if (S.pc === pc && S.videoW > 0 && S.videoH > 0) S.hasVideo = true; };
       };
 
       S.connectTimer = setTimeout(function () {
@@ -429,12 +480,19 @@ var WebGLRemoteBridgeLib = {
       });
     },
 
+    clearDisconnectedTimer: function () {
+      var S = WebGLRemote;
+      if (S.disconnectedTimer) { clearTimeout(S.disconnectedTimer); S.disconnectedTimer = null; }
+    },
+
     teardownPeer: function (reason) {
       var S = WebGLRemote;
       var pc = S.pc, dc = S.dc;
       var wasActive = !!pc;
       S.pc = null; S.dc = null;
       if (S.connectTimer) { clearTimeout(S.connectTimer); S.connectTimer = null; }
+      S.clearDisconnectedTimer();
+      if (wasActive) S.log("[WebRTC] peer closed — reason: " + reason);
 
       if (S.targetDeviceId && wasActive) S.send({ type: "disconnect", targetId: S.targetDeviceId, sessionId: S.sessionId, reason: reason });
 
@@ -505,12 +563,61 @@ var WebGLRemoteBridgeLib = {
       });
       // Mark a new frame only when the browser actually decoded one.
       if ("requestVideoFrameCallback" in v) {
-        var onFrame = function () { S.frameDirty = true; S.frameCount++; if (S.video === v) v.requestVideoFrameCallback(onFrame); };
+        var onFrame = function () { S.frameDirty = true; S.frameCount++; S.noteFrame(); if (S.video === v) v.requestVideoFrameCallback(onFrame); };
         v.requestVideoFrameCallback(onFrame);
       } else {
-        v.addEventListener("timeupdate", function () { S.frameDirty = true; });
+        v.addEventListener("timeupdate", function () { S.frameDirty = true; S.noteFrame(); });
       }
       return v;
+    },
+
+    noteFrame: function () {
+      var S = WebGLRemote, now = Date.now();
+      if (S.stalled) {
+        S.stalled = false;
+        S.log("[Video] frames are back after " + ((now - S.lastFrameAt) / 1000).toFixed(1) + " s");
+      }
+      S.lastFrameAt = now;
+    },
+
+    // Once a second while a stream is attached: restarts a <video> the browser paused, and says once
+    // per stall whether nothing arrives from the headset or packets arrive and nothing decodes.
+    watchVideo: function () {
+      var S = WebGLRemote, v = S.video, pc = S.pc;
+      if (!v || !S.stream || !pc || !S.connected) return;
+      if (typeof document !== "undefined" && document.hidden) { S.lastFrameAt = 0; S.stalled = false; return; }   // no frame callbacks in a hidden tab
+      if (v.paused) {
+        var p = v.play();
+        if (p && p.catch) p.catch(function () {});
+      }
+      if (!S.lastFrameAt) { if (S.frameCount) S.lastFrameAt = Date.now(); return; }
+      if (S.stalled || Date.now() - S.lastFrameAt < 3000) return;
+      S.stalled = true;
+
+      var track = S.stream.getVideoTracks()[0];
+      var head = "[Video] no decoded frame for 3 s (paused=" + v.paused + ", ready=" + v.readyState +
+                 ", track " + (track ? (track.muted ? "muted" : "live") + "/" + track.readyState : "none") +
+                 ", link " + pc.connectionState + ")";
+      var sample = function () {
+        return pc.getStats().then(function (stats) {
+          var out = { bytes: 0, frames: 0 };
+          stats.forEach(function (r) {
+            if (r.type === "inbound-rtp" && r.kind === "video") { out.bytes = r.bytesReceived || 0; out.frames = r.framesDecoded || 0; }
+          });
+          return out;
+        });
+      };
+      sample().then(function (a) {
+        setTimeout(function () {
+          if (S.pc !== pc) return;
+          sample().then(function (b) {
+            var bytes = b.bytes - a.bytes, frames = b.frames - a.frames;
+            S.log(head + ": " + (bytes <= 0 ? "nothing arrives from the headset"
+                                 : frames <= 0 ? bytes + " bytes/s arrive but nothing decodes"
+                                 : frames + " frames/s decode again"));
+          }).catch(function () { S.log(head); });
+        }, 1000);
+      }).catch(function () { S.log(head); });
     },
 
     attachVideo: function (stream) {
@@ -520,6 +627,8 @@ var WebGLRemoteBridgeLib = {
       v.srcObject = stream;
       var p = v.play();
       if (p && p.catch) p.catch(function (e) { S.log("[Video] play() blocked: " + e); });
+      S.lastFrameAt = 0; S.stalled = false;
+      if (!S.watchTimer) S.watchTimer = setInterval(S.watchVideo, 1000);
     },
 
     detachVideo: function () {
@@ -527,6 +636,8 @@ var WebGLRemoteBridgeLib = {
       var had = S.hasVideo;
       S.hasVideo = false; S.frameDirty = false; S.videoW = 0; S.videoH = 0;
       S.upOk = 0; S.frameCount = 0; S.diagAt = 0;   // re-arm diagnostics for the next session
+      S.lastFrameAt = 0; S.stalled = false;
+      if (S.watchTimer) { clearInterval(S.watchTimer); S.watchTimer = null; }
       if (S.stream) { try { S.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {} S.stream = null; }
       if (S.video) { try { S.video.pause(); S.video.srcObject = null; } catch (e) {} }
       if (had) S.emit("video-stopped", "");

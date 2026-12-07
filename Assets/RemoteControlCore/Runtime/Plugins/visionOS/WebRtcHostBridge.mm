@@ -38,6 +38,46 @@ static void VPR_Log(NSString *message)
     VPR_Emit(@"log", message);
 }
 
+// ───────── library log ─────────
+
+static RC_RTC(CallbackLogger) *g_libraryLog = nil;
+static NSObject *g_libraryLogLock = nil;
+static const int RCLibraryLogLinesPerWindow = 6;
+static const CFTimeInterval RCLibraryLogWindowSeconds = 10.0;
+
+// Encoder and video pipeline complaints only; ICE chatter would drown them.
+static BOOL RCIsVideoLogLine(NSString *message)
+{
+    static NSArray<NSString *> *keywords;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keywords = @[@"encod", @"h264", @"compression", @"pixel buffer", @"videostream", @"videosend", @"frame drop"];
+    });
+    for (NSString *keyword in keywords)
+        if ([message rangeOfString:keyword options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    return NO;
+}
+
+static void RCStartLibraryLog(void)
+{
+    if (g_libraryLog) return;
+    g_libraryLogLock = [[NSObject alloc] init];
+    g_libraryLog = [[RC_RTC(CallbackLogger) alloc] init];
+    g_libraryLog.severity = RC_RTC(LoggingSeverityWarning);
+    [g_libraryLog start:^(NSString *message) {
+        static CFAbsoluteTime windowStart = 0;
+        static int linesInWindow = 0;
+        if (!RCIsVideoLogLine(message)) return;
+        @synchronized (g_libraryLogLock) {
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (now - windowStart > RCLibraryLogWindowSeconds) { windowStart = now; linesInWindow = 0; }
+            if (linesInWindow++ >= RCLibraryLogLinesPerWindow) return;
+        }
+        NSString *line = [message stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        VPR_Log([@"[WebRTC lib] " stringByAppendingString:line]);
+    }];
+}
+
 void VPR_GetVideoConfig(int *width, int *height, int *fps)
 {
     if (width) *width = g_videoWidth;
@@ -59,6 +99,11 @@ void VPR_GetVideoConfig(int *width, int *height, int *fps)
 @property (atomic, assign) BOOL remoteDescriptionSet;
 @property (nonatomic, strong) NSMutableArray<RC_RTC(IceCandidate) *> *pendingCandidates;
 @property (atomic, assign) int64_t lastFrameNs;
+@property (atomic, assign) int sourceWidth;
+@property (atomic, assign) int sourceHeight;
+@property (atomic, assign) int64_t framesFed;
+@property (nonatomic, strong) dispatch_queue_t watchQueue;
+@property (nonatomic, strong) dispatch_source_t watchTimer;
 - (BOOL)createPeerWithIceServers:(NSArray<RC_RTC(IceServer) *> *)iceServers;
 - (void)handleRemoteOffer:(NSString *)sdp;
 - (void)addIceCandidate:(NSString *)candidate sdpMid:(NSString *)sdpMid sdpMLineIndex:(int)index;
@@ -135,12 +180,24 @@ static CVPixelBufferRef RCTakePooledBGRA(int width, int height)
     return buffer;
 }
 
+static const int64_t RCWatchIntervalSeconds = 2;
+static const int RCWatchMinFedFrames = 5;
+static const int RCWatchStalledChecks = 2;
+static const int RCWatchRetryChecks = 5;
+
 @implementation RCPeerHost
+{
+    int64_t _watchFed;
+    int64_t _watchEncoded;
+    int _watchStalled;
+    NSString *_watchFormat;
+}
 
 - (instancetype)init
 {
     if ((self = [super init])) {
         _factory = RCMakeFactory();
+        _watchQueue = dispatch_queue_create("com.superanretan.remotecontrol.videowatch", DISPATCH_QUEUE_SERIAL);
     }
     return self;
 }
@@ -175,6 +232,10 @@ static CVPixelBufferRef RCTakePooledBGRA(int width, int height)
     self.remoteDescriptionSet = NO;
     self.pendingCandidates = [NSMutableArray array];
     self.lastFrameNs = 0;
+    self.sourceWidth = 0;
+    self.sourceHeight = 0;
+    self.framesFed = 0;
+    [self startVideoWatch];
 
     VPR_Log(@"[WebRTC] Peer created.");
     return YES;
@@ -211,7 +272,107 @@ static CVPixelBufferRef RCTakePooledBGRA(int width, int height)
         encoding.maxBitrateBps = @(g_videoBitrateKbps * 1000);
         encoding.maxFramerate = @(g_videoFps);
     }
+    // A resolution step resets the hardware encoder and the browser's texture; under load drop frames instead.
+    params.degradationPreference = @(RC_RTC(DegradationPreferenceMaintainResolution));
     sender.parameters = params;
+}
+
+- (void)setEncodingActive:(BOOL)active
+{
+    RC_RTC(RtpSender) *sender = self.videoSender;
+    if (!sender) return;
+    RC_RTC(RtpParameters) *params = sender.parameters;
+    for (RC_RTC(RtpEncodingParameters) *encoding in params.encodings) encoding.isActive = active;
+    sender.parameters = params;
+}
+
+// ───────── encoder watch ─────────
+
+- (void)startVideoWatch
+{
+    [self stopVideoWatch];
+    __weak RCPeerHost *weakSelf = self;
+    dispatch_async(self.watchQueue, ^{
+        RCPeerHost *self = weakSelf;
+        if (!self) return;
+        self->_watchFed = 0;
+        self->_watchEncoded = -1;
+        self->_watchStalled = 0;
+        self->_watchFormat = nil;
+    });
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.watchQueue);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, RCWatchIntervalSeconds * NSEC_PER_SEC),
+                              RCWatchIntervalSeconds * NSEC_PER_SEC, NSEC_PER_SEC / 4);
+    dispatch_source_set_event_handler(timer, ^{ [weakSelf checkVideo]; });
+    dispatch_resume(timer);
+    self.watchTimer = timer;
+}
+
+- (void)stopVideoWatch
+{
+    dispatch_source_t timer = self.watchTimer;
+    self.watchTimer = nil;
+    if (timer) dispatch_source_cancel(timer);
+}
+
+- (void)checkVideo
+{
+    RC_RTC(PeerConnection) *pc = self.peer;
+    RC_RTC(RtpSender) *sender = self.videoSender;
+    if (!pc || !sender || !self.connected) return;
+
+    int64_t fed = self.framesFed;
+    __weak RCPeerHost *weakSelf = self;
+    [pc statisticsForSender:sender completionHandler:^(RC_RTC(StatisticsReport) *report) {
+        RCPeerHost *self = weakSelf;
+        if (!self) return;
+        for (RC_RTC(Statistics) *entry in report.statistics.allValues) {
+            if (![entry.type isEqualToString:@"outbound-rtp"]) continue;
+            NSDictionary<NSString *, NSObject *> *values = entry.values;
+            dispatch_async(self.watchQueue, ^{
+                if (self.peer == pc) [self noteVideoStats:values fed:fed];
+            });
+            return;
+        }
+    }];
+}
+
+- (void)noteVideoStats:(NSDictionary<NSString *, NSObject *> *)values fed:(int64_t)fed
+{
+    NSNumber *encodedValue = [values[@"framesEncoded"] isKindOfClass:[NSNumber class]] ? (NSNumber *)values[@"framesEncoded"] : nil;
+    int64_t encoded = encodedValue.longLongValue;
+    NSString *limit = [NSString stringWithFormat:@"%@", values[@"qualityLimitationReason"] ?: @"none"];
+
+    if (values[@"frameWidth"]) {
+        NSString *format = [NSString stringWithFormat:@"%@x%@ %@", values[@"frameWidth"], values[@"frameHeight"],
+                            values[@"encoderImplementation"] ?: @"unknown encoder"];
+        if (![format isEqualToString:_watchFormat]) {
+            _watchFormat = format;
+            VPR_Log([NSString stringWithFormat:@"[Video] encoding %@ (limited by %@).", format, limit]);
+        }
+    }
+
+    BOOL feeding = fed - _watchFed >= RCWatchMinFedFrames;
+    BOOL encoding = encoded > _watchEncoded;
+    _watchFed = fed;
+    _watchEncoded = encoded;
+    if (!feeding || encoding) {
+        if (encoding && _watchStalled >= RCWatchStalledChecks) VPR_Log(@"[Video] the encoder produces frames again.");
+        _watchStalled = 0;
+        return;
+    }
+
+    _watchStalled++;
+    if (_watchStalled != RCWatchStalledChecks && (_watchStalled - RCWatchStalledChecks) % RCWatchRetryChecks != 0) return;
+    VPR_Log([NSString stringWithFormat:@"[Video] frames are fed but none was encoded for %lld s (%@, limited by %@, target %@ bps); restarting the encoder.",
+             (long long)(_watchStalled * RCWatchIntervalSeconds), _watchFormat ?: @"no frame yet", limit, values[@"targetBitrate"] ?: @"?"]);
+
+    // Switching the encoding off and on makes WebRTC release the encoder and set up a new one.
+    [self setEncodingActive:NO];
+    __weak RCPeerHost *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), self.watchQueue, ^{
+        [weakSelf setEncodingActive:YES];
+    });
 }
 
 - (void)handleRemoteOffer:(NSString *)sdp
@@ -289,6 +450,7 @@ static CVPixelBufferRef RCTakePooledBGRA(int width, int height)
 
 - (void)close
 {
+    [self stopVideoWatch];
     RC_RTC(DataChannel) *dc = self.dataChannel;
     RC_RTC(PeerConnection) *pc = self.peer;
     self.dataChannel = nil;
@@ -338,6 +500,7 @@ static CVPixelBufferRef RCTakePooledBGRA(int width, int height)
                                                                  rotation:RC_RTC(VideoRotation_0)
                                                               timeStampNs:timestampNs];
     [source capturer:capturer didCaptureVideoFrame:frame];
+    self.framesFed++;
 }
 
 - (void)pushFrameBGRA:(const void *)data width:(int)width height:(int)height
@@ -352,6 +515,13 @@ static CVPixelBufferRef RCTakePooledBGRA(int width, int height)
     int64_t minIntervalNs = (int64_t)(1e9 / (double)MAX(g_videoFps, 1)) * 9 / 10;
     if (self.lastFrameNs != 0 && timestampNs - self.lastFrameNs < minIntervalNs) return;
     self.lastFrameNs = timestampNs;
+
+    // An output format with another aspect makes WebRTC crop and copy every frame on the CPU.
+    if (width != self.sourceWidth || height != self.sourceHeight) {
+        self.sourceWidth = width;
+        self.sourceHeight = height;
+        [source adaptOutputFormatToWidth:width height:height fps:g_videoFps];
+    }
 
     CVPixelBufferRef pixelBuffer = RCTakePooledBGRA(width, height);
     if (!pixelBuffer) return;
@@ -378,6 +548,7 @@ static CVPixelBufferRef RCTakePooledBGRA(int width, int height)
                                                                      rotation:RC_RTC(VideoRotation_0)
                                                                   timeStampNs:timestampNs];
         [source capturer:capturer didCaptureVideoFrame:frame];
+        self.framesFed++;
     }
     CVPixelBufferRelease(pixelBuffer);
 }
@@ -449,6 +620,7 @@ void VPR_Initialize(VPR_EventCallback callback)
 {
     g_callback = callback;
     if (!g_lock) g_lock = [[NSObject alloc] init];
+    RCStartLibraryLog();
     VPR_Log(@"[WebRTC] Native bridge initialized.");
 }
 

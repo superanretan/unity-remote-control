@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.3] - 2026-12-07
+
+### Fixed
+- **The picture froze while the session stayed up** (`nothing arrives from the headset` in the browser,
+  usually seconds after the receiver reported a resolution change). Two things made the hardware encoder
+  reconfigure mid-session until it stopped producing frames:
+  - The source was told to output the configured size (1920x1080) while Unity pushes frames snapped to a
+    multiple of 16 (1920x1072). WebRTC then cropped and rescaled every frame on the CPU. The output format
+    now follows the size of the frames actually pushed.
+  - No degradation preference was set, so WebRTC stepped the resolution down and up with the bitrate
+    estimate. The sender now uses `maintain-resolution`: under load it lowers the frame rate instead.
+
+### Added
+- Host log `[Video] encoding WxH <encoder> (limited by …)` whenever the encoded size or encoder changes.
+- An encoder watch: when frames are fed but none is encoded for 4 s the host logs it and restarts the
+  encoder (`[Video] frames are fed but none was encoded …`, then `[Video] the encoder produces frames again.`).
+- WebRTC's own warnings about the encoder reach the host log as `[WebRTC lib] …` (at most 6 lines per 10 s).
+
 ## [2.3.2] - 2026-12-04
 
 ### Fixed

@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.4] - 2026-12-07
+
+### Fixed
+- **No picture at all with a stream larger than 1280x720** (host log `[WebRTC lib] … H264 encode failed with
+  code: -12902`). Browsers offer H.264 level 3.1 and VideoToolbox refuses bigger frames at that level; until
+  2.3.3 the stream only ran while WebRTC kept the resolution below that and froze at the first step above it.
+  The encoder is now created with the level the configured size and rate need
+  (`[Video] H.264 level raised from 31 to 40 for 1920x1080 @ 15 fps.`).
+
 ## [2.3.3] - 2026-12-07
 
 ### Fixed

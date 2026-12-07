@@ -118,6 +118,68 @@ void VPR_GetVideoConfig(int *width, int *height, int *fps)
 static RCPeerHost *g_host = nil;
 static NSObject *g_lock = nil;
 
+// ───────── encoder factory ─────────
+
+typedef struct { unsigned idc; int maxMacroblocks; int maxMacroblocksPerSecond; } RCH264Level;
+static const RCH264Level RCH264Levels[] = {
+    { 31, 3600, 108000 }, { 32, 5120, 216000 }, { 40, 8192, 245760 }, { 42, 8704, 522240 },
+    { 50, 22080, 589824 }, { 51, 36864, 983040 }, { 52, 36864, 2073600 },
+};
+
+static unsigned RCH264LevelForStream(int width, int height, int fps)
+{
+    int macroblocks = ((width + 15) / 16) * ((height + 15) / 16);
+    size_t count = sizeof(RCH264Levels) / sizeof(RCH264Levels[0]);
+    for (size_t i = 0; i < count; i++)
+        if (macroblocks <= RCH264Levels[i].maxMacroblocks && macroblocks * fps <= RCH264Levels[i].maxMacroblocksPerSecond)
+            return RCH264Levels[i].idc;
+    return RCH264Levels[count - 1].idc;
+}
+
+// Browsers offer level 3.1 (1280x720 at most); VideoToolbox refuses larger frames at that level with -12902.
+static RC_RTC(VideoCodecInfo) *RCFitH264Level(RC_RTC(VideoCodecInfo) *info)
+{
+    NSString *profileLevel = info.parameters[@"profile-level-id"];
+    if (![info.name isEqualToString:@"H264"] || profileLevel.length != 6) return info;
+
+    unsigned offered = (unsigned)strtoul([profileLevel substringFromIndex:4].UTF8String, NULL, 16);
+    unsigned needed = RCH264LevelForStream(g_videoWidth, g_videoHeight, g_videoFps);
+    if (offered >= needed) return info;
+
+    NSMutableDictionary<NSString *, NSString *> *parameters = [info.parameters mutableCopy];
+    parameters[@"profile-level-id"] = [NSString stringWithFormat:@"%@%02x", [profileLevel substringToIndex:4], needed];
+    VPR_Log([NSString stringWithFormat:@"[Video] H.264 level raised from %u to %u for %dx%d @ %d fps.",
+             offered, needed, g_videoWidth, g_videoHeight, g_videoFps]);
+    return [[RC_RTC(VideoCodecInfo) alloc] initWithName:info.name parameters:parameters];
+}
+
+@interface RCEncoderFactory : NSObject <RC_RTC(VideoEncoderFactory)>
+- (instancetype)initWithFactory:(RC_RTC(DefaultVideoEncoderFactory) *)factory;
+@end
+
+@implementation RCEncoderFactory
+{
+    RC_RTC(DefaultVideoEncoderFactory) *_factory;
+}
+
+- (instancetype)initWithFactory:(RC_RTC(DefaultVideoEncoderFactory) *)factory
+{
+    if ((self = [super init])) _factory = factory;
+    return self;
+}
+
+- (NSArray<RC_RTC(VideoCodecInfo) *> *)supportedCodecs
+{
+    return [_factory supportedCodecs];
+}
+
+- (id<RC_RTC(VideoEncoder)>)createEncoder:(RC_RTC(VideoCodecInfo) *)info
+{
+    return [_factory createEncoder:RCFitH264Level(info)];
+}
+
+@end
+
 static RC_RTC(PeerConnectionFactory) *RCMakeFactory(void)
 {
     RC_RTC(DefaultVideoEncoderFactory) *encoder = [[RC_RTC(DefaultVideoEncoderFactory) alloc] init];
@@ -126,7 +188,8 @@ static RC_RTC(PeerConnectionFactory) *RCMakeFactory(void)
         if ([codec.name isEqualToString:@"H264"]) { encoder.preferredCodec = codec; break; }
     }
     RC_RTC(DefaultVideoDecoderFactory) *decoder = [[RC_RTC(DefaultVideoDecoderFactory) alloc] init];
-    return [[RC_RTC(PeerConnectionFactory) alloc] initWithEncoderFactory:encoder decoderFactory:decoder];
+    return [[RC_RTC(PeerConnectionFactory) alloc] initWithEncoderFactory:[[RCEncoderFactory alloc] initWithFactory:encoder]
+                                                           decoderFactory:decoder];
 }
 
 static NSString *RCConnectionStateName(RC_RTC(PeerConnectionState) state)

@@ -77,29 +77,44 @@ const LUA = {
 
 const LUA_KEYS = { mailboxPush: 2, pairAcquire: 2, pairRefresh: 2, pairRelease: 2, registryRemoveIfStale: 2, refreshOwner: 1 };
 
+const CONNECT_TIMEOUT_MS = 10000;
+
+// ioredis counts failed attempts until a connection is ready, so attempts that sat frozen with an idle Vercel instance
+// (each timing out on thaw) grow the back-off as if Redis had refused them, and the first registration after a quiet
+// spell waited the whole capped delay. An attempt that outlived its own connect timeout by far was frozen, not
+// refused: retry at once.
+export function reconnectDelay(times, attemptMs) {
+  if (attemptMs > CONNECT_TIMEOUT_MS * 2) return 50;
+  return Math.min(500 * 2 ** Math.min(times, 4), 5000);
+}
+
 export class RedisStore {
-  // createClient is a seam for tests; production always builds ioredis connections.
-  constructor(url, { keyPrefix = "rc", log = console.log, createClient = (u, o) => new Redis(u, o) } = {}) {
+  // createClient and now are seams for tests; production always builds ioredis connections.
+  constructor(url, { keyPrefix = "rc", log = console.log, createClient = (u, o) => new Redis(u, o), now = Date.now } = {}) {
     this.kind = "redis";
     this._p = keyPrefix;
     this._log = log;
-    const opts = {
+    const attemptStartedAt = { cmd: now(), sub: now() };
+    const opts = (label) => ({
       lazyConnect: false,
       maxRetriesPerRequest: 2,
       enableOfflineQueue: true,
-      connectTimeout: 10000,
-      retryStrategy: (times) => Math.min(1000 * 2 ** Math.min(times, 5), 15000),
-    };
-    this.cmd = createClient(url, opts);
+      connectTimeout: CONNECT_TIMEOUT_MS,
+      // A connection that reached ready and dropped later is an ordinary failure, whatever its age.
+      retryStrategy: (times) => reconnectDelay(times, attemptStartedAt[label] === null ? 0 : now() - attemptStartedAt[label]),
+    });
+    this.cmd = createClient(url, opts("cmd"));
     // Subscriber only: on a black-holed connection a SUBSCRIBE would otherwise hang until the kernel gives up
     // (minutes) and block every retry. A timed-out command is not withdrawn and may still run later, which is
     // harmless for SUBSCRIBE and PING but would silently lose a mailbox LPOP, so the command connection has none.
-    this.sub = createClient(url, { ...opts, commandTimeout: 5000 });
+    this.sub = createClient(url, { ...opts("sub"), commandTimeout: 5000 });
     for (const [name, lua] of Object.entries(LUA)) this.cmd.defineCommand(name, { numberOfKeys: LUA_KEYS[name], lua });
 
     for (const [label, c] of [["cmd", this.cmd], ["sub", this.sub]]) {
       c.on("error", (e) => this._log(`[redis:${label}] ${e.message}`));
       c.on("reconnecting", () => this._log(`[redis:${label}] reconnecting…`));
+      c.on("connecting", () => { attemptStartedAt[label] = now(); });
+      c.on("ready", () => { attemptStartedAt[label] = null; });
     }
 
     this._handlers = new Set();
